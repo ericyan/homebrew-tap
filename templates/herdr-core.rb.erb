@@ -1,0 +1,34 @@
+class HerdrCore < Formula
+  desc "Persistent terminal runtime for Herdr"
+  homepage "https://herdr.dev/core/"
+  url "<%= url %>"
+  version "<%= version %>"
+  sha256 "<%= sha256 %>"
+  license "Apache-2.0"
+
+  depends_on arch: :arm64
+  depends_on :macos
+
+  deny_network_access! :test
+
+  def install
+    libexec.install "Herdr Core.app"
+    executable = libexec/"Herdr Core.app/Contents/MacOS/herdr-core"
+    bin.install_symlink executable
+    bin.install_symlink executable => "hc"
+    doc.install "LICENSE", "THIRD-PARTY-NOTICES"
+  end
+
+
+  test do
+    ENV.keys.grep(/\A(?:HC_|XDG_)/).each { |key| ENV.delete(key) }
+    ENV["HC_SOCKET"] = (testpath/"unused.sock").to_s
+    ENV["XDG_CONFIG_HOME"] = (testpath/"config").to_s
+    ENV["XDG_DATA_HOME"] = (testpath/"data").to_s
+    ENV["XDG_STATE_HOME"] = (testpath/"state").to_s
+
+    assert_equal "hc #{version}", shell_output("\"#{bin}/herdr-core\" --version").strip
+    assert_equal "hc #{version}", shell_output("\"#{bin}/hc\" --version").strip
+    assert_equal (doc/"THIRD-PARTY-NOTICES").read, shell_output("\"#{bin}/hc\" --licenses")
+  end
+end

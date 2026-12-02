@@ -1,0 +1,357 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "digest"
+require "erb"
+require "json"
+require "net/http"
+require "pathname"
+require "time"
+require "timeout"
+require "tmpdir"
+
+require "uri"
+
+module GenerateFormula
+  JSON_LIMIT = 4 * 1024 * 1024
+  ARCHIVE_LIMIT = 512 * 1024 * 1024
+  CHECKSUM_LIMIT = 1024 * 1024
+  SIGNATURE_LIMIT = 64 * 1024
+
+  METADATA_TIMEOUT = 90
+  ARCHIVE_TIMEOUT = 600
+  SOCKET_TIMEOUT = 30
+  MAX_REDIRECTS = 5
+
+  VERSION = /\A(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\z/
+  SHA256 = /\A[0-9a-fA-F]{64}\z/
+  ASSET_QUERY_HOSTS = [
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "github-releases.githubusercontent.com"
+  ].freeze
+
+  class StrictHash < Hash
+    def []=(key, value)
+      raise "duplicate JSON field" if key?(key)
+      super
+    end
+  end
+
+  class Metadata
+    def read_bounded_body(response, limit)
+      size = 0
+      response.read_body do |chunk|
+        size += chunk.bytesize
+        raise "download too large" if size > limit
+        yield chunk if block_given?
+      end
+      size
+    end
+
+    def download(url, hosts, limit, timeout, digest_only: false)
+      Timeout.timeout(timeout) do
+        (MAX_REDIRECTS + 1).times do |hop|
+          digest = Digest::SHA256.new
+          body = "".b
+          uri = validate_url(url, hosts)
+          http = Net::HTTP.new(uri.host, uri.port)
+          http.use_ssl = true
+          http.open_timeout = SOCKET_TIMEOUT
+          http.read_timeout = SOCKET_TIMEOUT
+          http.max_retries = 0 if http.respond_to?(:max_retries=)
+
+          request = Net::HTTP::Get.new(uri.request_uri)
+          request["User-Agent"] = "homebrew-tap-formula-generator"
+          request["Accept-Encoding"] = "identity"
+          redirect_url = nil
+
+          http.request(request) do |response|
+            header_size = response.to_hash.sum do |name, values|
+              name.to_s.bytesize + values.sum { |value| value.to_s.bytesize }
+            end
+            raise "HTTP headers too large" if header_size > 64 * 1024
+
+            if response.is_a?(Net::HTTPRedirection)
+              raise "invalid redirect" unless %w[301 302 303 307 308].include?(response.code)
+
+              location = response["location"]
+              raise "too many redirects" if hop == MAX_REDIRECTS
+              raise "invalid redirect" if location.nil?
+
+              read_bounded_body(response, 64 * 1024)
+
+              begin
+                redirect_url = URI.join(uri.to_s, location).to_s
+              rescue URI::InvalidURIError
+                raise "invalid redirect"
+              end
+              next
+            end
+
+            raise "upstream HTTP error" unless response.is_a?(Net::HTTPOK)
+            raise "unexpected content encoding" unless
+              (response["content-encoding"] || "identity").downcase == "identity"
+
+            length = response["content-length"]
+            raise "download too large or invalid length" if
+              length && (!length.match?(/\A[0-9]+\z/) || length.to_i > limit)
+
+            size = read_bounded_body(response, limit) do |chunk|
+              digest.update(chunk)
+              body << chunk unless digest_only
+            end
+
+            raise "incomplete download" if length && size != length.to_i
+          end
+
+          if redirect_url
+            url = redirect_url
+            next
+          end
+
+          return digest_only ? digest.hexdigest : body
+        end
+
+      end
+    rescue Timeout::Error
+      raise "download timed out"
+    end
+
+    def load_json(url, hosts)
+      data = download(url, hosts, JSON_LIMIT, METADATA_TIMEOUT)
+      JSON.parse(data,
+                 object_class: StrictHash,
+                 parse_constant: proc { raise "invalid JSON number" })
+    rescue JSON::ParserError, EncodingError
+      raise "invalid upstream JSON"
+    end
+
+    def validate_sha256(value)
+      raise "invalid SHA-256" unless value.is_a?(String) && SHA256.match?(value)
+      value.downcase
+    end
+
+    def validate_version(value)
+      raise "invalid stable version" unless value.is_a?(String) && VERSION.match?(value)
+    end
+
+    private
+
+    def validate_url(url, hosts)
+      raise "invalid URL" unless url.is_a?(String) && url.ascii_only? && !url.match?(/[\x00-\x20\x7f]/)
+
+      uri = URI.parse(url)
+      trusted = uri.is_a?(URI::HTTPS) && hosts.include?(uri.host) && uri.port == 443
+      trusted &&= uri.user.nil? && uri.password.nil? && uri.fragment.nil?
+      trusted &&= uri.query.nil? || ASSET_QUERY_HOSTS.include?(uri.host)
+      raise "untrusted URL" unless trusted
+
+      uri
+    rescue URI::InvalidURIError
+      raise "invalid URL"
+    end
+
+  end
+
+  class HerdrMetadata < Metadata
+    BASE = "https://releases.herdr.dev/core"
+    HOSTS = ["releases.herdr.dev"].freeze
+
+    def archive_hosts
+      HOSTS
+    end
+
+    def herdr_url(version)
+      "#{BASE}/#{version}/herdr-core-macos-aarch64.tar.gz"
+    end
+
+    def fetch
+      latest = load_json("#{BASE}/latest.json", HOSTS)
+      raise "invalid Herdr manifest" unless latest.is_a?(Hash)
+
+      version = latest["version"]
+      validate_version(version)
+
+      generation = latest["generation"]
+      raise "invalid Herdr generation" unless generation.is_a?(Integer) && generation >= 1
+
+      targets = latest["targets"]
+      target = targets.is_a?(Hash) ? targets["macos-aarch64"] : nil
+      raise "invalid Herdr target URL" unless target.is_a?(Hash) && target["url"] == herdr_url(version)
+
+      checksum = validate_sha256(target["sha256"])
+      versioned = load_json("#{BASE}/#{version}/manifest.json", HOSTS)
+      raise "Herdr manifests differ" unless latest.eql?(versioned)
+
+      {version: version, url: target["url"], sha256: checksum}
+    end
+
+  end
+
+  class MiseMetadata < Metadata
+    API = "https://api.github.com/repos/jdx/mise/releases/latest"
+    BASE = "https://github.com/jdx/mise/releases/download"
+    PUBLIC_KEY = "RWTC3g8W3z4RZK3V3qv7fa1QY4JEWyBtqIHW+85QlJpZc5yG+uNYNBSZ"
+    API_HOSTS = ["api.github.com"].freeze
+    ASSET_HOSTS = [
+      "github.com",
+      "release-assets.githubusercontent.com",
+      "objects.githubusercontent.com",
+      "github-releases.githubusercontent.com"
+    ].freeze
+
+    def archive_hosts
+      ASSET_HOSTS
+    end
+
+    def mise_name(version)
+      "mise-v#{version}-macos-arm64.tar.gz"
+    end
+
+    def mise_url(version, name)
+      "#{BASE}/v#{version}/#{name}"
+    end
+
+    def fetch
+      release = load_json(API, API_HOSTS)
+      raise "mise release is not published stable" unless
+        release.is_a?(Hash) && release["draft"] == false && release["prerelease"] == false
+
+      published = release["published_at"]
+      raise "invalid mise publication date" unless published.is_a?(String)
+
+      begin
+        published_at = Time.iso8601(published).utc
+      rescue ArgumentError
+        raise "invalid mise publication date"
+      end
+      raise "mise release is not yet published" if published_at > Time.now.utc
+
+      tag = release["tag_name"]
+      raise "invalid mise tag" unless tag.is_a?(String) && tag.start_with?("v")
+
+      version = tag.delete_prefix("v")
+      validate_version(version)
+
+      assets = release["assets"]
+      raise "invalid mise assets" unless assets.is_a?(Array)
+
+      names = [mise_name(version), "SHASUMS256.txt", "SHASUMS256.txt.minisig"]
+      urls = {}
+      names.each do |name|
+        matches = assets.select { |asset| asset.is_a?(Hash) && asset["name"] == name }
+        raise "missing or duplicate mise asset" unless matches.length == 1
+
+        asset = matches.first
+        raise "missing or duplicate mise asset" unless asset["state"] == "uploaded"
+
+        url = asset["browser_download_url"]
+        raise "invalid mise asset URL" unless url == mise_url(version, name)
+        urls[name] = url
+      end
+
+      checksums = download(urls["SHASUMS256.txt"], ASSET_HOSTS, CHECKSUM_LIMIT, METADATA_TIMEOUT)
+      signature = download(urls["SHASUMS256.txt.minisig"], ASSET_HOSTS, SIGNATURE_LIMIT, METADATA_TIMEOUT)
+      verify_minisign(checksums, signature)
+
+      checksum = checksum_entry(checksums, names.first)
+      {version: version, url: urls[names.first], sha256: checksum}
+    end
+
+    private
+
+    def checksum_entry(data, name)
+      text = data.dup.force_encoding(Encoding::UTF_8)
+      raise "invalid checksum manifest" unless text.valid_encoding?
+
+      matches = text.each_line.each_with_object([]) do |line, found|
+        match = /\A([0-9a-fA-F]{64}) [ *](?:\.\/)?([A-Za-z0-9._+-]+)\r?\n?\z/.match(line)
+        raise "invalid checksum manifest" unless match
+        found << match[1].downcase if match[2] == name
+      end
+
+      raise "missing or duplicate archive checksum" unless matches.length == 1
+      matches.first
+    end
+
+    def verify_minisign(checksums, signature)
+      Dir.mktmpdir("tap-minisign-") do |directory|
+        manifest = File.join(directory, "SHASUMS256.txt")
+        signature_path = File.join(directory, "SHASUMS256.txt.minisig")
+        File.binwrite(manifest, checksums)
+        File.binwrite(signature_path, signature)
+
+        command = ["minisign", "-Vm", manifest, "-x", signature_path, "-P", PUBLIC_KEY]
+        begin
+          pid = Process.spawn(*command, in: :close, out: File::NULL, err: File::NULL)
+        rescue Errno::ENOENT
+          warn "warning: minisign is not installed"
+          return false
+        end
+        status = nil
+        begin
+          Timeout.timeout(30) do
+            _caught_pid, status = Process.wait2(pid)
+          end
+        rescue Timeout::Error
+          begin
+            Process.kill("TERM", pid)
+          rescue Errno::ESRCH
+            nil
+          end
+          begin
+            Timeout.timeout(1) { _caught_pid, status = Process.wait2(pid) }
+          rescue Timeout::Error
+            begin
+              Process.kill("KILL", pid)
+            rescue Errno::ESRCH
+              nil
+            end
+            _caught_pid, status = Process.wait2(pid)
+          end
+          raise "minisign timed out"
+        end
+        raise "minisign verification failed" unless status && status.success?
+      end
+    end
+  end
+
+  def main(argv = ARGV, root = Pathname(__dir__).parent)
+    unless argv.length == 1 && %w[herdr-core mise].include?(argv.first)
+      warn "usage: generate {herdr-core|mise}"
+      return 1
+    end
+
+    begin
+      package = argv.first
+      metadata = package == "herdr-core" ? HerdrMetadata.new : MiseMetadata.new
+      release = metadata.fetch
+
+      archive_hash = metadata.download(
+        release[:url],
+        metadata.archive_hosts,
+        ARCHIVE_LIMIT,
+        ARCHIVE_TIMEOUT,
+        digest_only: true
+      )
+      raise "archive SHA-256 mismatch" unless archive_hash == release[:sha256]
+
+      template = root / "templates" / "#{package}.rb.erb"
+      output = root / "Formula" / "#{package}.rb"
+      raise "formula path must not be a symlink" if output.symlink?
+      output.binwrite(ERB.new(template.read).result_with_hash(release).encode("UTF-8"))
+      puts "#{package} #{release[:version]}: generated"
+      0
+    rescue RuntimeError => error
+      warn "generation failed: #{error.message}"
+      1
+    rescue SocketError, SystemCallError
+      warn "generation failed: network or filesystem error"
+      1
+    end
+  end
+  module_function :main
+end
+
+exit(GenerateFormula.main(ARGV)) if $PROGRAM_NAME == __FILE__

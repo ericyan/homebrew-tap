@@ -1,0 +1,52 @@
+name: Test pull requests
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+permissions: {}
+
+concurrency:
+  group: test-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test PR on Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      HOMEBREW_NO_INSTALL_UPGRADE: '1'
+    steps:
+      - name: Check out the pull request merge result
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run script unit tests
+        run: |
+          if ! git diff --quiet "${{ github.event.pull_request.base.sha }}" HEAD -- scripts/ tests/; then
+            ruby tests/generate_spec.rb -v
+            ruby tests/test_spec.rb -v
+          else
+            echo 'No script or test changes; unit suites skipped.'
+          fi
+
+      - name: Test changed formulae
+        run: |
+          ruby scripts/test --changed-only \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head HEAD

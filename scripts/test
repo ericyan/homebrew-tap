@@ -1,0 +1,240 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "fileutils"
+require "json"
+require "open3"
+require "optparse"
+require "pathname"
+require "set"
+
+module TestFormulae
+  PACKAGES = %w[herdr-core mise].freeze
+
+  module_function
+
+  def run(command, cwd: nil, env: nil, capture_output: false)
+    options = {}
+    options[:chdir] = cwd.to_s if cwd
+
+    if capture_output
+      stdout, stderr, status = Open3.capture3(env || {}, *command, **options)
+      unless status.success?
+        detail = [stdout.to_s.strip, stderr.to_s.strip].reject(&:empty?).join("\n")
+        raise detail.empty? ? "command failed: #{command.join(' ')}" : detail
+      end
+      return stdout.to_s
+    end
+
+    stdin, merged, waiter = Open3.popen2e(env || {}, *command, **options)
+    stdin.close
+    output = []
+    merged.each_line do |line|
+      output << line
+      $stdout.write(line)
+    end
+    status = waiter.value
+    unless status.success?
+      detail = output.join.strip
+      raise detail.empty? ? "command failed: #{command.join(' ')}" : detail
+    end
+    output.join
+  rescue Errno::ENOENT
+    raise "command not found: #{command.first}"
+  end
+
+  def require_regular_file(path, description)
+    pathname = Pathname(path)
+    raise "#{description} must be a regular file" if pathname.symlink? || !pathname.file?
+  end
+
+  def changed_packages(tap_dir, base, head = "HEAD")
+    output = run([
+      "git", "-C", tap_dir.to_s, "diff", "--name-only", "-z", "--no-renames",
+      base, head, "--", "Formula/", "templates/"
+    ], capture_output: true)
+    changed = output.split("\0").reject(&:empty?).to_set
+    packages = changed.each_with_object([]) do |path, found|
+      match = %r{\A(?:Formula/(.+)\.rb|templates/(.+)\.rb\.erb)\z}.match(path)
+      package = match && (match[1] || match[2])
+      found << package if PACKAGES.include?(package)
+    end
+
+    unsupported_formula_paths = changed.select do |path|
+      path.start_with?("Formula/") && !PACKAGES.include?(path.delete_prefix("Formula/").delete_suffix(".rb"))
+    end
+    raise "unsupported formula paths: #{unsupported_formula_paths.sort.inspect}" unless unsupported_formula_paths.empty?
+
+    relevant = changed.select do |path|
+      path.start_with?("Formula/") || path.start_with?("templates/")
+    end
+    puts "Changed formula paths/templates: #{relevant.to_a.sort.inspect}"
+    packages.uniq
+  end
+
+  def tap_identity(tap_dir, env: nil)
+    repository = env && env["GITHUB_REPOSITORY"]
+    if repository.nil? || repository.empty?
+      remote = run(["git", "-C", tap_dir.to_s, "remote", "get-url", "origin"], capture_output: true, env: env).strip
+      if remote =~ %r{(?:github\.com[:/])([^/]+)/([^/]+?)(?:\.git)?\z}
+        repository = "#{Regexp.last_match(1)}/#{Regexp.last_match(2)}"
+      end
+    end
+    raise "cannot determine tap owner and repository" unless repository
+
+    owner, repo_name = repository.downcase.split("/", 2)
+    raise "invalid GITHUB_REPOSITORY" unless owner && repo_name
+    repo_name = repo_name.sub(/\.git\z/, "")
+    tap_name = repo_name.start_with?("homebrew-") ? repo_name.delete_prefix("homebrew-") : repo_name
+    [owner, repo_name, "#{owner}/#{tap_name}"]
+  end
+
+  def ensure_local_tap(tap_dir, env: nil)
+    tap_dir = Pathname(tap_dir).expand_path
+    owner, repo_name, tap_name = tap_identity(tap_dir, env: env)
+    brew_repository = run(["brew", "--repository"], capture_output: true, env: env).lines.first.to_s.strip
+    raise "brew --repository returned no path" if brew_repository.empty?
+
+    disk_repo_name = repo_name.start_with?("homebrew-") ? repo_name : "homebrew-#{repo_name}"
+    tap_location = Pathname(brew_repository) / "Library" / "Taps" / owner / disk_repo_name
+    created = false
+    if tap_location.exist? || tap_location.symlink?
+      existing = tap_location.realpath
+      raise "the tap location is occupied by another checkout" unless existing == tap_dir.realpath
+    else
+      tap_location.dirname.mkpath
+      FileUtils.ln_s(tap_dir, tap_location)
+      created = true
+    end
+    [tap_name, tap_location, created]
+  end
+
+  def cleanup_local_tap(tap_location, trusted_formulae, env: nil)
+    cleanup_errors = []
+    trusted_formulae.reverse_each do |brew_formula|
+      begin
+        run(["brew", "untrust", "--formula", brew_formula], env: env)
+      rescue RuntimeError => error
+        cleanup_errors << "could not untrust #{brew_formula}: #{error.message}"
+      end
+    end
+
+    if tap_location && tap_location.symlink?
+      begin
+        FileUtils.rm(tap_location)
+      rescue SystemCallError => error
+        cleanup_errors << "could not remove tap symlink: #{error.message}"
+      end
+    elsif tap_location && tap_location.exist?
+      cleanup_errors << "tap location is not a symlink; leaving it in place"
+    end
+
+    raise "cleanup failed: #{cleanup_errors.join('; ')}" unless cleanup_errors.empty?
+  end
+
+  def formula_is_trusted(brew_formula, env: nil)
+    output = run(["brew", "trust", "--formula", "--json", "v1"], capture_output: true, env: env)
+    parsed = JSON.parse(output)
+    entries = parsed.is_a?(Array) ? parsed : parsed.fetch("formulae", [])
+    entries.map(&:to_s).include?(brew_formula)
+  rescue JSON::ParserError
+    false
+  end
+
+  def test_formulae(tap_dir, packages, env: nil)
+    tap_dir = Pathname(tap_dir).expand_path
+    formula_dir = tap_dir / "Formula"
+    raise "Formula must be a real directory" if formula_dir.symlink? || !formula_dir.directory?
+
+    tap_name, tap_location, created = ensure_local_tap(tap_dir, env: env)
+    trusted = []
+    begin
+      installed = run(["brew", "list", "--formula"], capture_output: true, env: env).lines.map(&:strip)
+      packages.each do |package|
+        formula = formula_dir / "#{package}.rb"
+        require_regular_file(formula, "The selected formula #{package}")
+        raise "#{package} is already installed; a clean install is required" if installed.include?(package)
+
+        brew_formula = "#{tap_name}/#{package}"
+        puts "Testing #{brew_formula}"
+        already_trusted = formula_is_trusted(brew_formula, env: env)
+        run(["brew", "trust", "--formula", brew_formula], env: env)
+        trusted << brew_formula unless already_trusted
+        run(["brew", "style", "--formula", brew_formula], env: env)
+        run(["brew", "audit", "--formula", brew_formula], env: env)
+        run(["brew", "install", "--formula", "--build-from-source", "--include-test", brew_formula], env: env)
+        run(["brew", "test", brew_formula], env: env)
+      end
+    ensure
+      cleanup_local_tap(created ? tap_location : nil, trusted, env: env)
+    end
+  end
+
+  def expand_packages(items)
+    packages = []
+    items.each do |item|
+      candidates = item == "both" ? %w[herdr-core mise] : [item]
+      candidates.each do |package|
+        packages << package unless packages.include?(package)
+      end
+    end
+    packages
+  end
+
+  def main(argv = ARGV)
+    options = {
+      tap_dir: Pathname.pwd,
+      head: "HEAD",
+      changed_only: false
+    }
+
+    parser = OptionParser.new do |opts|
+      opts.banner = "usage: test [herdr-core|mise|both] [options]"
+      opts.on("--tap-dir PATH") { |value| options[:tap_dir] = Pathname(value) }
+      opts.on("--changed-only") { options[:changed_only] = true }
+      opts.on("--base SHA") { |value| options[:base] = value }
+      opts.on("--head SHA") { |value| options[:head] = value }
+    end
+
+    begin
+      parser.parse!(argv)
+    rescue OptionParser::ParseError => error
+      warn error.message
+      warn parser
+      return 1
+    end
+
+    invalid = argv.reject { |item| %w[herdr-core mise both].include?(item) }
+    unless invalid.empty?
+      warn "usage: test [herdr-core|mise|both] [options]"
+      return 1
+    end
+
+    begin
+      if options[:changed_only]
+        raise "packages cannot be used with --changed-only" unless argv.empty?
+        raise "--base is required with --changed-only" unless options[:base]
+
+        packages = changed_packages(options[:tap_dir], options[:base], options[:head])
+        if packages.empty?
+          puts "No formula changes; formula tests skipped"
+          return 0
+        end
+      else
+        raise "provide a package or use --changed-only" if argv.empty?
+        packages = expand_packages(argv)
+      end
+
+      test_formulae(options[:tap_dir], packages, env: ENV.to_h)
+      0
+    rescue RuntimeError => error
+      warn "formula test failed: #{error.message}"
+      1
+    rescue SystemCallError => error
+      warn "formula test failed: #{error.message}"
+      1
+    end
+  end
+end
+
+exit(TestFormulae.main(ARGV)) if $PROGRAM_NAME == __FILE__
