@@ -1,4 +1,4 @@
-name: Test pull requests
+name: Integration test
 
 on:
   pull_request:
@@ -12,17 +12,16 @@ on:
 permissions: {}
 
 concurrency:
-  group: test-pr-${{ github.event.pull_request.number }}
+  group: integration-test-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: Test PR on Apple Silicon
+  integration-test:
+    name: Integration test on Apple Silicon
     runs-on: macos-15
     timeout-minutes: 45
     permissions:
       contents: read
-      pull-requests: read
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_ANALYTICS: '1'
@@ -45,7 +44,7 @@ jobs:
             echo 'No script or test changes; unit suites skipped.'
           fi
 
-      - name: Test changed formulae
+      - name: Test updated formulae
         run: |
           ruby scripts/test --changed-only \
             --base "${{ github.event.pull_request.base.sha }}" \
