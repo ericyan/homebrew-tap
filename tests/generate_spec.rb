@@ -167,7 +167,7 @@ describe GenerateFormula do
     herdr.must_include "depends_on :macos"
     mise.must_include "depends_on arch: :arm64"
     mise.must_include "depends_on macos: :monterey"
-    mise.must_include 'version "<%= version %>"'
+
     mise.wont_include "shells:"
   end
 
