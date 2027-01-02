@@ -1,8 +1,8 @@
 class Mise < Formula
   desc "Development environment and tool version manager"
   homepage "https://mise.jdx.dev/"
-  url "https://github.com/jdx/mise/releases/download/v2026.12.15/mise-v2026.12.15-macos-arm64.tar.gz"
-  sha256 "faabf95980a7394b976e059c09f95d33cc25ea2f7f896950e3d80103bc8520e4"
+  url "https://github.com/jdx/mise/releases/download/v2027.1.0/mise-v2027.1.0-macos-arm64.tar.gz"
+  sha256 "996b07bb8fb4da53005bd6b3a67d152a3c18710f1764703ff48a20e8c696adc1"
   license "MIT"
 
   depends_on arch: :arm64
